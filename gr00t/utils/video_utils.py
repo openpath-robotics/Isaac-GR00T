@@ -398,6 +398,21 @@ def get_frames_by_indices(
         cap.release()
         frames = np.array(frames)
         return frames
+    elif video_backend == "pyav":
+        # Decode in presentation order (PyAV reorders B-frames), collecting only the
+        # requested frame numbers. Returns NHWC RGB uint8, matching torchcodec/decord.
+        wanted = [int(i) for i in indices]
+        target = set(wanted)
+        decoded: dict[int, np.ndarray] = {}
+        with av.open(video_path) as container:
+            stream = container.streams.video[0]
+            stream.thread_type = "AUTO"
+            for pos, frame in enumerate(container.decode(stream)):
+                if pos in target:
+                    decoded[pos] = frame.to_ndarray(format="rgb24")
+                    if len(decoded) == len(target):
+                        break
+        return np.stack([decoded[i] for i in wanted])
     else:
         raise NotImplementedError
 
