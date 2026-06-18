@@ -130,6 +130,10 @@ class PolicyServer:
             getattr(self.policy, "get_modality_config", lambda: {}),
             requires_input=False,
         )
+        # ── 2026-06-18 RTC 구현: RTC endpoint 등록 ───────────────────────────
+        if hasattr(self.policy, "get_action_rtc"):
+            self.register_endpoint("get_action_rtc", self.policy.get_action_rtc)
+        # ── 2026-06-18 RTC 구현 끝 ────────────────────────────────────────────
 
     def _kill_server(self):
         """
@@ -277,6 +281,42 @@ class PolicyClient(BasePolicy):
             "get_action", {"observation": observation, "options": options}
         )
         return tuple(response)  # Convert list (from msgpack) to tuple of (action, info)
+
+    # ── 2026-06-18 RTC 구현 ───────────────────────────────────────────────────
+    def get_action_rtc(
+        self,
+        observation: dict[str, Any],
+        prev_chunk: "np.ndarray",
+        d: int,
+        s: int,
+        beta: float = 5.0,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """
+        RTC-guided 액션 요청 (2026-06-18 RTC 구현).
+
+        인자:
+            observation: get_action 과 동일한 관측값
+            prev_chunk : (H, actual_D) np.ndarray — 이전 청크 normalized (모델 공간)
+            d          : inference_delay
+            s          : execute_horizon
+            beta       : max guidance weight
+
+        반환:
+            (action_dict, info_dict)
+            info_dict["action_pred_normalized"]: (B, H, actual_D) — 다음 RTC 호출 시 prev_chunk
+        """
+        response = self.call_endpoint(
+            "get_action_rtc",
+            {
+                "observation": observation,
+                "prev_chunk":  prev_chunk,
+                "d":           d,
+                "s":           s,
+                "beta":        beta,
+            },
+        )
+        return tuple(response)
+    # ── 2026-06-18 RTC 구현 끝 ────────────────────────────────────────────────
 
     def reset(self, options: dict[str, Any] | None = None) -> dict[str, Any]:
         return self.call_endpoint("reset", {"options": options})

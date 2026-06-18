@@ -101,6 +101,17 @@ class Gr00tPolicy(BasePolicy):
         assert len(language_delta_indices) == 1, "Only one language delta index is supported"
         self.language_key = language_keys[0]
 
+        # ── 2026-06-18 RTC 구현: 실제 action 차원 수 계산 ────────────────────
+        # normalized action 에서 유효한 dims 수 = embodiment 의 모든 action key 의 dim 합
+        # (예: openarm = arm(7) + gripper(1) = 8)
+        self._rtc_action_dim: int = sum(
+            int(self.processor.state_action_processor.norm_params[
+                self.embodiment_tag.value]["action"][key]["dim"]
+            )
+            for key in self.modality_configs["action"].modality_keys
+        )
+        # ── 2026-06-18 RTC 구현 끝 ────────────────────────────────────────────
+
     def _unbatch_observation(self, value: dict[str, Any]) -> list[dict[str, Any]]:
         """Unbatch a batched observation into a list of single observations.
 
@@ -355,7 +366,16 @@ class Gr00tPolicy(BasePolicy):
         casted_action = {
             key: value.astype(np.float32) for key, value in unnormalized_action.items()
         }
-        return casted_action, {}
+
+        # ── 2026-06-18 RTC 구현: normalized action 을 info 에 포함 ────────────
+        # decode_action 과 동일한 horizon 으로 clip → _A_cur_normalized shape 일관성 유지
+        # (모델 H > delta_indices H 인 경우 모델 출력을 잘라서 반환)
+        _act_horizon = len(self.modality_configs["action"].delta_indices)
+        action_pred_np = normalized_action.cpu().numpy()[:, :_act_horizon, :self._rtc_action_dim]
+        info = {"action_pred_normalized": action_pred_np}
+        # ── 2026-06-18 RTC 구현 끝 ────────────────────────────────────────────
+
+        return casted_action, info
 
     def check_action(self, action: dict[str, Any]) -> None:
         """Validate that the action has the correct structure and types.
@@ -415,6 +435,85 @@ class Gr00tPolicy(BasePolicy):
             Dictionary containing the info after resetting the policy
         """
         return {}
+
+    # ── 2026-06-18 RTC 구현 ───────────────────────────────────────────────────
+    def get_action_rtc(
+        self,
+        observation: dict[str, Any],
+        prev_chunk: np.ndarray,
+        d: int,
+        s: int,
+        beta: float = 5.0,
+        options: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """
+        RTC-guided 액션 생성 (2026-06-18 RTC 구현).
+
+        인자:
+            observation: get_action 과 동일한 관측값 dict
+            prev_chunk : (H, actual_D) np.ndarray — 이전 청크 normalized 값
+                         (get_action 반환 info["action_pred_normalized"][0] 를 그대로 사용)
+            d          : inference_delay
+            s          : execute_horizon
+            beta       : max guidance weight
+
+        반환:
+            (action_dict, info_dict)
+            action_dict: 기존 get_action 과 동일 (decoded absolute)
+            info_dict  : {"action_pred_normalized": (B, H, actual_D)}
+        """
+        # ── 1. 관측값 처리 (_get_action 과 동일한 전처리) ─────────────────────
+        unbatched_observations = self._unbatch_observation(observation)
+        processed_inputs = []
+        states = []
+        for obs in unbatched_observations:
+            vla_step_data = self._to_vla_step_data(obs)
+            states.append(vla_step_data.states)
+            messages = [{"type": MessageType.EPISODE_STEP.value, "content": vla_step_data}]
+            processed_inputs.append(self.processor(messages))
+
+        collated_inputs = self.collate_fn(processed_inputs)
+        collated_inputs = _rec_to_dtype(collated_inputs, dtype=torch.bfloat16)
+
+        # ── 2. prev_chunk → torch.Tensor (B, H, actual_D) ─────────────────────
+        B = len(unbatched_observations)
+        prev_chunk_t = torch.from_numpy(
+            np.asarray(prev_chunk, dtype=np.float32)
+        ).to(device=self.model.device, dtype=torch.bfloat16)
+        if prev_chunk_t.ndim == 2:
+            prev_chunk_t = prev_chunk_t.unsqueeze(0).expand(B, -1, -1)  # (B, H, actual_D)
+
+        # ── 3. RTC-guided 추론 (enable_grad — no_grad/inference_mode 쓰지 않음) ─
+        # get_action_rtc 내부에서 x_t 에 대해서만 grad 를 사용
+        # collated_inputs = BatchFeature({"inputs": batch}) 이므로 ["inputs"] 로 언래핑
+        # (기존 _get_action 의 self.model.get_action(**collated_inputs) 와 동일한 효과)
+        model_pred = self.model.get_action_rtc(
+            inputs=collated_inputs["inputs"],
+            prev_chunk=prev_chunk_t,
+            d=d,
+            s=s,
+            beta=beta,
+        )
+        normalized_action = model_pred["action_pred"].float()
+
+        # ── 4. Decode ──────────────────────────────────────────────────────────
+        batched_states = {}
+        for k in self.modality_configs["state"].modality_keys:
+            batched_states[k] = np.stack([st[k] for st in states], axis=0)
+        unnormalized_action = self.processor.decode_action(
+            normalized_action.cpu().numpy(), self.embodiment_tag, batched_states
+        )
+        casted_action = {
+            key: value.astype(np.float32) for key, value in unnormalized_action.items()
+        }
+
+        # ── 5. normalized 결과 캐시용 반환 (_get_action 과 동일한 horizon clip) ─
+        _act_horizon = len(self.modality_configs["action"].delta_indices)
+        action_pred_np = normalized_action.cpu().numpy()[:, :_act_horizon, :self._rtc_action_dim]
+        info = {"action_pred_normalized": action_pred_np}
+
+        return casted_action, info
+    # ── 2026-06-18 RTC 구현 끝 ────────────────────────────────────────────────
 
 
 class Gr00tSimPolicyWrapper(PolicyWrapper):
