@@ -21,6 +21,20 @@ class MsgSerializer:
     def from_bytes(data: bytes) -> Any:
         return msgpack.unpackb(data, object_hook=MsgSerializer.decode_custom_classes)
 
+    # JPEG-compress uint8 image arrays to cut network payload (~15x for 224x224 RGB).
+    # Transparent: applies to any (..., H, W, 3) uint8 array; everything else uses npy.
+    # Falls back to npy if OpenCV is unavailable so the client stays dependency-light.
+    JPEG_QUALITY = 90
+
+    @staticmethod
+    def _cv2():
+        try:
+            import cv2
+
+            return cv2
+        except ImportError:
+            return None
+
     @staticmethod
     def decode_custom_classes(obj):
         if not isinstance(obj, dict):
@@ -29,6 +43,17 @@ class MsgSerializer:
             return ModalityConfig(**obj["as_json"])
         if "__ndarray_class__" in obj:
             return np.load(io.BytesIO(obj["as_npy"]), allow_pickle=False)
+        if "__jpeg_imgs__" in obj:
+            cv2 = MsgSerializer._cv2()
+            h, w, c = obj["hwc"]
+            frames = [
+                cv2.cvtColor(
+                    cv2.imdecode(np.frombuffer(buf, np.uint8), cv2.IMREAD_COLOR),
+                    cv2.COLOR_BGR2RGB,
+                )
+                for buf in obj["frames"]
+            ]
+            return np.stack(frames).reshape(*obj["lead"], h, w, c)
         return obj
 
     @staticmethod
@@ -39,6 +64,29 @@ class MsgSerializer:
                 "as_json": to_json_serializable(obj),
             }
         if isinstance(obj, np.ndarray):
+            cv2 = MsgSerializer._cv2()
+            is_image = (
+                cv2 is not None
+                and obj.dtype == np.uint8
+                and obj.ndim >= 3
+                and obj.shape[-1] == 3
+                and obj.shape[-2] >= 32
+                and obj.shape[-3] >= 32
+            )
+            if is_image:
+                h, w, c = obj.shape[-3:]
+                frames = obj.reshape(-1, h, w, c)
+                params = [cv2.IMWRITE_JPEG_QUALITY, MsgSerializer.JPEG_QUALITY]
+                encoded = [
+                    cv2.imencode(".jpg", cv2.cvtColor(f, cv2.COLOR_RGB2BGR), params)[1].tobytes()
+                    for f in frames
+                ]
+                return {
+                    "__jpeg_imgs__": True,
+                    "frames": encoded,
+                    "lead": list(obj.shape[:-3]),
+                    "hwc": [h, w, c],
+                }
             output = io.BytesIO()
             np.save(output, obj, allow_pickle=False)
             return {"__ndarray_class__": True, "as_npy": output.getvalue()}
